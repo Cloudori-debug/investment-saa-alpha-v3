@@ -237,3 +237,35 @@ def test_desk_empty_ctx() -> None:
     desk = build_soft_ops_desk(ctx, root=ROOT)
     assert desk.slot_rows == ()
     assert desk.writes_target is False
+
+
+def test_flat_soft_not_counted_as_held() -> None:
+    """수량0·weight0 Soft는 보유 Soft가 아니라 슬롯 후보."""
+    soft = [
+        _row("005930", name="삼성전자", weight=12.0, held=False),
+        _row("383220", name="F&F", weight=12.0, held=False),
+    ]
+    ops = [
+        _row("005930", name="삼성전자", weight=12.0, held=True),
+        _row("383220", name="F&F", weight=0.0, held=True),  # 멤버십만
+    ]
+    ctx = SimpleNamespace(
+        root=str(ROOT),
+        screen_market="KOSPI",
+        market="KOSPI",
+        portfolio_rows=soft,
+        ops_portfolio_rows=ops,
+        scoreboard_rows=soft,
+        proposal_blocked_rows=[],
+        source_data_dir=str(ROOT / "data"),
+    )
+    desk = build_soft_ops_desk(ctx, root=ROOT)
+    assert desk.legend.held_soft_n == 1
+    # 플랫 Soft는 신규 슬롯에 남아야 함 (이미 보유로 스킵 금지)
+    slot_tks = {str(r.get("티커") or "") for r in desk.slot_rows}
+    assert "383220" in slot_tks
+    flat_slots = [
+        r for r in desk.slot_rows if str(r.get("티커")) == "383220"
+    ]
+    assert flat_slots
+    assert "이미 보유" not in str(flat_slots[0].get("프로그램") or "")

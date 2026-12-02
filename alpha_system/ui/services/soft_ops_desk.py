@@ -120,6 +120,8 @@ def _build_slot_table(
     )
     rows: list[dict[str, Any]] = []
     seen: set[str] = set()
+    from alpha_system.ui.services.trade_signal_light import with_light
+
     for h in ranked_hints:
         seen.add(h.ticker)
         rows.append(
@@ -129,7 +131,7 @@ def _build_slot_table(
                 "티커": h.ticker,
                 "Soft": "슬롯",
                 "프로그램": h.program_ko,
-                "사람": h.human_ko,
+                "사람": with_light(h.stance) + f" · {h.human_ko}",
             }
         )
     for r in soft_rows or []:
@@ -147,7 +149,7 @@ def _build_slot_table(
                 "티커": tk,
                 "Soft": "슬롯",
                 "프로그램": "슬롯 · 이미 보유",
-                "사람": "보유는 표 B · 배지만",
+                "사람": with_light("보유참조") + " · 표 B · 배지만",
             }
         )
     return rows
@@ -197,6 +199,8 @@ def _build_hold_table(
             continue
         name = str(getattr(r, "name", None) or tk)
         act = action_by.get(tk)
+        from alpha_system.ui.services.trade_signal_light import with_light
+
         if act is None:
             soft_rel = "슬롯 안" if in_soft else "슬롯 밖 (관찰)"
             rows.append(
@@ -204,7 +208,7 @@ def _build_hold_table(
                     "종목": f"{name} {tk}".strip(),
                     "티커": tk,
                     "보유": "Y",
-                    "프로그램": "—",
+                    "프로그램": with_light("미정"),
                     "Soft관계": soft_rel,
                     "사람": "미정",
                 }
@@ -217,7 +221,7 @@ def _build_hold_table(
                 "종목": f"{name} {tk}".strip(),
                 "티커": tk,
                 "보유": "Y",
-                "프로그램": prog,
+                "프로그램": with_light(prog),
                 "Soft관계": soft_rel,
                 "사람": human,
             }
@@ -313,12 +317,14 @@ def _build_rotation_table(
         # still allow thesis exits; soft-out softened in hold table
         pass
     buy: NextBuyItem | None = queue.items[0] if queue.items else None
+    from alpha_system.ui.services.trade_signal_light import with_light
+
     if buy is None:
         b_lab = "(대기 없음 → 단기채)"
-        todo = f"{badge} 후 현금/단기채 · 사람"
+        todo = f"{with_light(badge)} 후 현금/단기채 · 사람"
     else:
         b_lab = f"{buy.name} {buy.ticker}".strip()
-        todo = f"{badge} → {buy.name} 분할 · 미정"
+        todo = f"{with_light(badge)} → {buy.name} 분할 · 미정"
     return [
         {
             "팔": f"{name_a} {tk_a}".strip(),
@@ -416,12 +422,21 @@ def build_soft_ops_desk(
     blocked = list(getattr(ctx, "proposal_blocked_rows", None) or [])
 
     soft = _ticker_set(soft_rows)
-    held = _ticker_set(ops_rows)
-    for r in scoreboard:
-        if getattr(r, "is_held", False):
-            tk = norm_ticker(getattr(r, "ticker", None))
-            if tk:
-                held.add(tk)
+    # 실보유 = 수량>0 또는 weight>0 · 플랫(수량0·멤버십) Soft는 held 아님
+    held: set[str] = set()
+    for r in ops_rows:
+        tk = norm_ticker(
+            r.get("ticker") if isinstance(r, dict) else getattr(r, "ticker", None)
+        )
+        if not tk or tk == "000000":
+            continue
+        extra = getattr(r, "extra", None) or {}
+        qty = _f(extra.get("quantity")) if isinstance(extra, dict) else None
+        if qty is None:
+            qty = _f(getattr(r, "quantity", None))
+        w = _f(getattr(r, "weight_pct", None)) or 0.0
+        if (qty is not None and qty > 0.0) or w > 0.05:
+            held.add(tk)
 
     today_n, hold_lo, hold_hi = _funnel_limits(base)
     ma_map = _ma_label_map(base, market)
@@ -536,15 +551,19 @@ def build_soft_ops_desk(
             track_rows_for_table,
         )
 
+        # Soft·보유·스코어보드 이름을 합쳐 티커-only 라벨을 피함
+        soft_names = soft_names_from_rows(soft_rows)
+        soft_names.update(soft_names_from_rows(ops_rows))
+        soft_names.update(soft_names_from_rows(scoreboard))
         track_board = sync_soft_proposal_track(
             base,
             market=market,
-            soft_names=soft_names_from_rows(soft_rows),
+            soft_names=soft_names,
             held_tickers=held,
             as_of=getattr(ctx, "as_of", None),
             persist=True,
         )
-        track_rows = track_rows_for_table(track_board)
+        track_rows = track_rows_for_table(track_board, root=base)
         track_note = (
             f"제안→보유→슬롯아웃 · 윈도우 {track_board.rule.window_days}일 · "
             f"아웃 {track_board.rule.monthly_from_days}일~ 월 Review · "
@@ -600,7 +619,9 @@ def render_soft_ops_desk(st: Any, desk: SoftOpsDesk) -> None:
     st.markdown(f"**Soft 운영** · {leg.counts_ko}")
     st.info(leg.line_ko)
     st.caption(
-        "읽는 순: 실보유(B) → Soft 슬롯(A) → 관찰(C) → 트래킹(D) · 중기면 B만 HTS"
+        "읽는 순: 실보유(B) → Soft 슬롯(A) → 관찰(C) → 트래킹(D) · 중기면 B만 HTS · "
+        "신호등+수량(종목=100): 🟢사기≤33% · 🟡유지0% · 🟠줄이기25%·환금50% · 🔴전량100% · ⚪보류 · "
+        "🟣정리=수량0 장부행(매도 아님)"
     )
 
     st.markdown("**B. 실보유** · 중기 본체 · Soft 순위와 분리")

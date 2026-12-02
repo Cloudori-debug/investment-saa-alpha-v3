@@ -163,13 +163,62 @@ def _peer_market_mid_rows(
     return kospi, kosdaq
 
 
+def _mid_ops_badge_by_ticker(
+    ctx: DashboardContext,
+) -> dict[str, tuple[str, str]]:
+    """중기 Soft 배지 SoT: 전량/환금/줄이기/유지 · 트레일 팔기 문구 금지."""
+    from alpha_system.proposal_chart import norm_ticker
+    from alpha_system.ui.services.weight_action import step_label_ko
+
+    out: dict[str, tuple[str, str]] = {}
+    rows = list(getattr(ctx, "ops_portfolio_rows", None) or []) + list(
+        ctx.portfolio_rows or []
+    )
+    for row in rows:
+        tk = norm_ticker(getattr(row, "ticker", None))
+        if not tk or tk in out:
+            continue
+        kind = str(getattr(row, "ops_signal", "") or "").strip()
+        label = str(getattr(row, "ops_signal_label", "") or "").strip()
+        detail = str(getattr(row, "ops_signal_detail", "") or "").strip()
+        if kind in ("exit_full", "cash_half", "trim"):
+            badge = step_label_ko(kind)
+            out[tk] = (badge, label or detail or badge)
+        elif kind == "missing":
+            out[tk] = ("유지", label or detail or "목표가 없음 · 배지 유지")
+        else:
+            out[tk] = ("유지", label or detail or "보유 · 배지·월 Review")
+    return out
+
+
+def _short_trail_action(action: str, signal: str) -> str:
+    """단기 행 전용 · 트레일 밴드 → 트레일전량/환금/줄이기."""
+    from alpha_system.ui.services.trade_desk import (
+        ACTION_SELL,
+        ACTION_TRIM,
+    )
+
+    sig = str(signal or "")
+    if action == ACTION_SELL:
+        return "트레일전량"
+    if action == ACTION_TRIM:
+        if "절반" in sig:
+            return "트레일환금"
+        return "트레일줄이기"
+    return action
+
+
 def _desk_records(
     ctx: DashboardContext,
     *,
     holdings_in_proposal_only: bool = False,
     sleeve: str = "중기",
 ) -> list[dict[str, object]]:
-    """One decision row per name. Scores stay on 확인."""
+    """One decision row per name. Scores stay on 확인.
+
+    중기 Soft: 배지(전량·환금·줄이기·유지·사기)만 · 트레일 팔기/줄이기 금지.
+    단기: 트레일전량/환금/줄이기 · Soft 배지와 섞지 않음.
+    """
     from alpha_system.ui.services.trade_desk import (
         ACTION_BUY,
         ACTION_CLEAR,
@@ -226,7 +275,9 @@ def _desk_records(
     )
     weights = _proposal_weight_by_ticker(ctx)
     mid_soft = str(sleeve).startswith("중기")
+    mid_badges = _mid_ops_badge_by_ticker(ctx) if mid_soft else {}
     soft_hints: dict[str, Any] = {}
+    ops_missing: set[str] = set()
     if mid_soft:
         try:
             from alpha_system.proposal_chart import norm_ticker
@@ -239,11 +290,18 @@ def _desk_records(
                 rank_soft_trade_hints,
             )
 
+            # 수량 0 placeholder는 Soft 신규 힌트에서 보유로 치지 않음
             held_set = {
                 tk
-                for t, _, _ in holdings
-                if (tk := norm_ticker(t))
+                for t, _, q in holdings
+                if (tk := norm_ticker(t)) and float(q) > 0
             }
+            for prow in list(ctx.portfolio_rows or []):
+                pt = norm_ticker(getattr(prow, "ticker", None))
+                if pt and str(getattr(prow, "ops_signal", "") or "").strip() == (
+                    "missing"
+                ):
+                    ops_missing.add(pt)
             today_n = int(
                 today_buy_names_max(policy=load_alpha_book_ops(Path(ctx.root)))
             )
@@ -256,18 +314,38 @@ def _desk_records(
             )
         except Exception:  # noqa: BLE001
             soft_hints = {}
+            ops_missing = set()
+
+    from alpha_system.ui.services.today_book_plan import (
+        human_with_how_much,
+        today_pct_label,
+    )
+    from alpha_system.ui.services.trade_signal_light import with_light
 
     action_ord = {
         ACTION_SELL: 0,
+        "전량": 0,
+        "트레일전량": 0,
         ACTION_TRIM: 1,
+        "환금": 1,
+        "줄이기": 1,
+        "트레일환금": 1,
+        "트레일줄이기": 1,
         ACTION_CLEAR: 2,
         ACTION_HOLD: 3,
+        "유지": 3,
+        "슬롯 재검토": 3,
+        "Soft 교체": 3,
         ACTION_BUY: 4,
         "보류": 5,
     }
     out: list[dict[str, object]] = []
     for row in desk:
+        # Soft 밖·수량0 「정리」= positions 잔여행일 뿐 · 오늘 매매 할 일 아님
+        if row.action == ACTION_CLEAR:
+            continue
         weight = weights.get(row.ticker)
+        soft_w = round(weight, 1) if weight is not None else None
         action = row.action
         signal = row.signal
         human = ""
@@ -275,10 +353,18 @@ def _desk_records(
         if mid_soft and action == ACTION_BUY:
             from alpha_system.proposal_chart import norm_ticker as _nt
 
-            hint = soft_hints.get(_nt(row.ticker) or row.ticker)
+            tk_buy = _nt(row.ticker) or row.ticker
+            hint = soft_hints.get(tk_buy)
             if hint is None:
                 hint = soft_hints.get(row.ticker)
-            if hint is not None:
+            # Soft 표시 목표가만 있고 출구 ledger missing이면 사기 금지
+            if tk_buy in ops_missing:
+                action = "보류"
+                signal = "출구 YAML 없음 · 사기 금지"
+                human = signal
+                if hint is not None:
+                    pri = int(hint.rank)
+            elif hint is not None:
                 pri = int(hint.rank)
                 human = hint.human_ko
                 signal = hint.human_ko
@@ -292,30 +378,71 @@ def _desk_records(
                 human = signal
             else:
                 human = "미정 · 살지/보류/패스"
-        elif mid_soft and action == ACTION_HOLD:
-            human = "보유 · 배지·월 Review"
-        elif mid_soft and action in (ACTION_SELL, ACTION_TRIM, ACTION_CLEAR):
-            human = "배지만 집행 · Soft 순위 추종 금지"
+        elif mid_soft:
+            # 트레일 팔기/줄이기 무시 → 중기 배지만
+            from alpha_system.proposal_chart import norm_ticker as _nt
+
+            tk = _nt(row.ticker) or row.ticker
+            badge, badge_sig = mid_badges.get(
+                tk, ("유지", "보유 · 배지·월 Review")
+            )
+            # 실수량 0이면 전량·환금은 HTS 매도가 아님 → Soft 슬롯 Review
+            if str(row.held or "") != "보유" and badge in (
+                "전량",
+                "환금",
+                "줄이기",
+            ):
+                # 대기·신호대기 아님 · Soft 슬롯 교체(승격)가 다음 행동
+                action = "Soft 교체"
+                signal = badge_sig
+                human = f"배지참고={badge}"
+            else:
+                action = badge
+                signal = badge_sig
+                if badge in ("전량", "환금", "줄이기"):
+                    human = "배지만 집행 · Soft 순위 추종 금지"
+                else:
+                    human = "보유 · 배지·월 Review"
         elif not mid_soft:
-            human = "단기 · Soft와 섞지 않음"
+            if action in (ACTION_SELL, ACTION_TRIM):
+                action = _short_trail_action(action, signal)
+                human = "단기 트레일 · Soft 배지와 섞지 않음"
+            else:
+                human = "단기 · Soft와 섞지 않음"
+        human = human_with_how_much(
+            action=action,
+            human=human,
+            soft_target_pct=soft_w,
+            held_label=str(row.held or ""),
+        )
         out.append(
             {
                 "우선": pri,
-                "할 일": action,
+                "할 일": with_light(action),
+                "오늘%": today_pct_label(action),
+                "Soft목표%": soft_w,
                 "구분": sleeve,
                 "종목": row.name,
                 "코드": row.ticker,
                 "보유": row.held,
                 "제안": row.proposal,
-                "비중": round(weight, 1) if weight is not None else None,
+                "비중": soft_w,
                 "현재가": row.price,
                 "신호": signal,
                 "사람": human or "—",
             }
         )
+    def _action_sort_key(label: object) -> int:
+        raw = str(label or "")
+        for ch in ("🟢", "🔴", "🟠", "🟡", "⚪", "🟣", "⚫"):
+            raw = raw.replace(ch, "")
+        # strip size suffix " 25%" etc.
+        body = raw.strip().split()[0] if raw.strip() else ""
+        return action_ord.get(body, action_ord.get(raw.strip(), 50))
+
     out.sort(
         key=lambda r: (
-            action_ord.get(str(r.get("할 일") or ""), 50),
+            _action_sort_key(r.get("할 일")),
             int(r["우선"]) if isinstance(r.get("우선"), int) else 999,
             str(r.get("종목") or ""),
         )
@@ -434,16 +561,32 @@ def _activist_desk_records(ctx: DashboardContext) -> list[dict[str, object]]:
             human = "촉매 종료 Review · Soft와 합산 금지"
             pri = None
         w = float(getattr(row, "of_mid_soft_pct", 0) or 0) if row else None
+        from alpha_system.ui.services.today_book_plan import (
+            human_with_how_much,
+            today_pct_label,
+        )
+        from alpha_system.ui.services.trade_signal_light import with_light
+
+        soft_w = round(w, 2) if w is not None else None
+        held_lab = "보유" if in_held else "—"
+        human = human_with_how_much(
+            action=action,
+            human=human,
+            soft_target_pct=soft_w,
+            held_label=held_lab,
+        )
         out.append(
             {
                 "우선": pri,
-                "할 일": action,
+                "할 일": with_light(action),
+                "오늘%": today_pct_label(action),
+                "Soft목표%": soft_w,
                 "구분": "행동주의",
                 "종목": name,
                 "코드": tk,
                 "보유": "Y" if in_held else "",
                 "제안": "Y" if in_prop else "",
-                "비중": round(w, 2) if w is not None else None,
+                "비중": soft_w,
                 "현재가": live.get(tk),
                 "신호": (
                     f"Soft대비 {w:g}%"
@@ -460,21 +603,33 @@ def _render_dual_sleeve_caption(ctx: DashboardContext) -> None:
     """Soft 75 · 행동주의 25 한 줄 (포트 집행 안내)."""
     root = Path(getattr(ctx, "root", ".") or ".")
     theme_pct = 25.0
-    soft_n = len(ctx.portfolio_rows or [])
+    soft_rows = list(ctx.portfolio_rows or [])
+    soft_n = len(soft_rows)
+    soft_held_n = 0
+    soft_flat_n = soft_n
     act_n = 0
     try:
+        from alpha_system.proposal_chart import norm_ticker
         from alpha_system.review.treasury_activist_proposal import (
             build_activist_proposal,
         )
         from alpha_system.review.treasury_activist_sizing import load_sizing_raw
+        from alpha_system.ui.services.today_book_plan import soft_held_flat_sets
 
         raw = load_sizing_raw(root)
         theme_pct = float(raw.get("theme_of_mid_soft_pct") or 50)
         soft_tks = [
-            str(getattr(r, "ticker", "") or "").zfill(6)
-            for r in (ctx.portfolio_rows or [])
-            if str(getattr(r, "ticker", "") or "").strip("0")
+            tk
+            for r in soft_rows
+            if (tk := norm_ticker(getattr(r, "ticker", None)))
         ]
+        holdings = [
+            (str(r["ticker"]), str(r["name"]), float(r["quantity"]))
+            for r in _saved_kr_alpha_rows(ctx)
+        ]
+        held_set, flat_set = soft_held_flat_sets(soft_tks, holdings=holdings)
+        soft_held_n = len(held_set)
+        soft_flat_n = len(flat_set)
         act_n = len(
             build_activist_proposal(
                 root,
@@ -487,7 +642,8 @@ def _render_dual_sleeve_caption(ctx: DashboardContext) -> None:
     soft_pct = max(0.0, 100.0 - theme_pct)
     st.markdown(
         f'<div class="pf-hh-tip" role="note">'
-        f"<b>중기 반반</b> · 팩터 Soft ≈{soft_pct:g}% ({soft_n}종) · "
+        f"<b>중기 반반</b> · 팩터 Soft ≈{soft_pct:g}% "
+        f"(슬롯 {soft_n}·실보유 {soft_held_n}·플랫 {soft_flat_n}) · "
         f"하케다카 ≈{theme_pct:g}% ({act_n}종) · "
         f"겹치면 Soft 우선 · 합산 주문 금지 · HTS Review"
         f"</div>",
@@ -548,37 +704,65 @@ def _render_today_book_copy(rows: list[dict[str, object]]) -> None:
 def _render_today_book(
     mid_ctx: DashboardContext, short_ctx: DashboardContext
 ) -> None:
-    """중기 Soft·행동주의·단기 할 일을 종목당 한 줄로 합친다."""
+    """중기 Soft(배지)·행동주의·단기(트레일) — 같은 종목도 구분별 별행."""
+    from alpha_system.ui.services.today_book_plan import (
+        build_soft_desk_plan,
+        guide_rows_for_today_book,
+        playbook_caption,
+    )
+
     rows = _desk_records(mid_ctx, sleeve="중기 Soft")
-    seen = {str(row["코드"]) for row in rows}
+    seen_mid = {str(row["코드"]) for row in rows}
     for row in _activist_desk_records(mid_ctx):
         code = str(row["코드"])
-        if code in seen:
+        if code in seen_mid:
             # Soft 우선: 행동주의 행은 Soft에 있으면 스킵
             continue
         rows.append(row)
-        seen.add(code)
+        seen_mid.add(code)
     for row in _desk_records(
         short_ctx, holdings_in_proposal_only=True, sleeve="단기"
     ):
-        code = str(row["코드"])
-        if code in seen:
-            for kept in rows:
-                if str(kept["코드"]) == code and str(kept["구분"]).startswith(
-                    "중기"
-                ):
-                    kept["구분"] = f"{kept['구분']}·단기"
-            continue
+        # 중기와 같은 코드여도 단기 트레일 행은 별도 유지 (합치지 않음)
         rows.append(row)
-        seen.add(code)
     st.markdown("**오늘 매매**")
     _render_dual_sleeve_caption(mid_ctx)
+    try:
+        from dataclasses import replace
+
+        holdings = [
+            (str(r["ticker"]), str(r["name"]), float(r["quantity"]))
+            for r in _saved_kr_alpha_rows(mid_ctx)
+        ]
+        plan = build_soft_desk_plan(mid_ctx, holdings=holdings)
+        soft_buy_n = sum(
+            1
+            for r in rows
+            if str(r.get("구분") or "").startswith("중기 Soft")
+            and "사기" in str(r.get("할 일") or "")
+        )
+        act_buy_n = sum(
+            1
+            for r in rows
+            if str(r.get("구분") or "") == "행동주의"
+            and "사기" in str(r.get("할 일") or "")
+        )
+        plan = replace(plan, today_buy_open=soft_buy_n)
+        guide = guide_rows_for_today_book(mid_ctx, plan, trade_rows=rows)
+        # Soft 승격 후보(실종목)를 Soft 교체·행동주의와 한 표로
+        rows = list(guide) + list(rows)
+        st.caption(
+            playbook_caption(plan)
+            + f" · Soft승격 {len(guide)}종 · Soft사기 {soft_buy_n} · "
+            f"행동주의사기 {act_buy_n}"
+        )
+    except Exception:  # noqa: BLE001
+        pass
     st.caption(
-        "주문은 HTS. 우선·사람=객관 기본안(Review). "
-        "구분=중기 Soft / 행동주의 / 단기. "
-        "Soft 오늘 신규≤2 · 행동주의≤1 · Soft와 합산 금지 · "
-        "팔기=전량 · 줄이기=25% 또는 절반 · "
-        "비중=Soft는 제안% · 행동주의는 Soft대비%."
+        "구분 Soft 승격=점수판 Soft밖 실종목(시프트업 등) · "
+        "중기 Soft 교체=플랫 Soft 이종목0% · 행동주의·단기. "
+        "현금 임시파킹≠목표 · Soft 4–6 채우기 · 오늘 Soft≤2·≤33% · "
+        "주문 HTS · Soft·행동주의 합산 금지 · target 자동기입 없음."
     )
     if not rows:
         st.info(
@@ -1020,18 +1204,33 @@ def render_portfolio(
 
     # ② 목표 구성 바 (시장 70/30 통합 바는 접기 — 중복 완화)
     try:
+        from alpha_system.proposal_chart import norm_ticker
         from alpha_system.ui.services.alpha_envelope_board import (
             book_slide_bar_html,
             build_book_slide_segments,
             combined_soft_budget_html,
             market_budget_frac_pct,
         )
+        from alpha_system.ui.services.today_book_plan import soft_held_flat_sets
 
+        _mid_rows = list(mid_ctx.portfolio_rows or [])
+        _short_rows = list(short_ctx.portfolio_rows or [])
+        _soft_tks = {
+            tk
+            for r in (_mid_rows + _short_rows)
+            if (tk := norm_ticker(getattr(r, "ticker", None)))
+        }
+        _holdings = [
+            (str(r["ticker"]), str(r["name"]), float(r["quantity"]))
+            for r in _saved_kr_alpha_rows(mid_ctx)
+        ]
+        _, _flat_soft = soft_held_flat_sets(_soft_tks, holdings=_holdings)
         _segs, _sleeves = build_book_slide_segments(
             None,
             root=Path(ctx.root),
-            mid_proposal_rows=list(mid_ctx.portfolio_rows or []),
-            short_proposal_rows=list(short_ctx.portfolio_rows or []),
+            mid_proposal_rows=_mid_rows,
+            short_proposal_rows=_short_rows,
+            flat_tickers=_flat_soft,
         )
         st.markdown(
             book_slide_bar_html(_segs, sleeves=_sleeves),
@@ -2697,7 +2896,22 @@ def _render_proposal_book(
         if proposal_eligible_sorter and eligible:
             eligible = proposal_eligible_sorter(eligible, ctx)
         blocked = list(getattr(ctx, "proposal_blocked_rows", None) or [])
-        held_n = len(getattr(ctx, "ops_portfolio_rows", None) or [])
+        # 수량0·멤버십만 행은 「이미 든 것」에서 제외 (오늘매매 Soft 실보유와 동일)
+        held_n = 0
+        for _hr in getattr(ctx, "ops_portfolio_rows", None) or []:
+            try:
+                _w = float(getattr(_hr, "weight_pct", None) or 0)
+            except (TypeError, ValueError):
+                _w = 0.0
+            _ex = getattr(_hr, "extra", None) or {}
+            _q = None
+            if isinstance(_ex, dict) and "quantity" in _ex:
+                try:
+                    _q = float(_ex.get("quantity"))
+                except (TypeError, ValueError):
+                    _q = None
+            if (_q is not None and _q > 0) or _w > 0.05:
+                held_n += 1
         if short:
             sec_title = copy_get(
                 "portfolio", "sec_proposal_short", default="단기 제안"

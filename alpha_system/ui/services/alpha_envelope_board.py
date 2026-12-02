@@ -116,6 +116,28 @@ def resolve_equity_cash_shares(
     return float(pol.equity_share), float(pol.cash_share), pol
 
 
+def market_sleeve_share(
+    root: Path | None,
+    market: str,
+    horizon: str = "mid",
+) -> float:
+    """Alpha-book fraction for Soft equal-weight in one market (Review-only).
+
+    mid_share|short_share × kospi_of_*|kosdaq_of_* — does not merge rankings
+    or write target_portfolio.
+    """
+    base = Path(root) if root is not None else Path(".")
+    unified = resolve_unified_sleeves(base)
+    policy = load_alpha_book_ops(base)
+    h = str(horizon or "mid").strip().lower()
+    sleeve = (
+        float(unified.short_share)
+        if h.startswith("short")
+        else float(unified.mid_share)
+    )
+    return sleeve * float(policy.market_of_horizon(market, h))
+
+
 def _satellite_of_equity(book: AlphaBookOpsPolicy) -> float:
     raw = book.raw.get("book") if isinstance(book.raw, dict) else None
     if isinstance(raw, dict) and raw.get("satellite_of_equity") is not None:
@@ -199,9 +221,23 @@ def resolve_unified_sleeves(root: Path | None = None) -> UnifiedSleeves:
     )
 
 
-def _sum_weight_pct(rows: Sequence[object] | None) -> float:
+def _row_ticker(row: object) -> str:
+    raw = str(getattr(row, "ticker", "") or "").strip()
+    return raw.zfill(6) if raw.isdigit() else raw
+
+
+def _sum_weight_pct(
+    rows: Sequence[object] | None,
+    *,
+    exclude_tickers: set[str] | None = None,
+) -> float:
+    """제안 weight 합. exclude=플랫 Soft 등 → 집행%에서 빼 파킹으로 보낸다."""
+    skip = {str(t).zfill(6) if str(t).isdigit() else str(t) for t in (exclude_tickers or set())}
     prop_pct_raw = 0.0
     for row in rows or ():
+        tk = _row_ticker(row)
+        if tk and tk in skip:
+            continue
         try:
             w = getattr(row, "weight_pct", None)
             if w is None:
@@ -225,33 +261,38 @@ def build_alpha_envelope_alloc(
     short_proposal_rows: Sequence[object] | None = None,
     mid_proposal_rows: Sequence[object] | None = None,
     active_horizon: str = "mid",
+    flat_tickers: set[str] | None = None,
 ) -> AlphaEnvelopeAlloc:
-    """통합 정책 + 오늘 집행. mid/short 행을 넘기면 각각 합산, 아니면 proposal=활성 탭."""
+    """통합 정책 + 오늘 집행. mid/short 행을 넘기면 각각 합산, 아니면 proposal=활성 탭.
+
+    flat_tickers=수량0 Soft → 집행(공격)에서 제외 · 대기/파킹으로 읽음.
+    """
     _ = book_policy  # cash from unified sleeves
     base = Path(root) if root is not None else Path(".")
     sleeves = resolve_unified_sleeves(base)
     hz = "short" if str(active_horizon or "").lower() in {"short", "s"} else "mid"
+    flat = flat_tickers
 
     mid_dep: Optional[float]
     short_dep: Optional[float]
     if mid_proposal_rows is not None and short_proposal_rows is not None:
-        mid_dep = _sum_weight_pct(mid_proposal_rows)
-        short_dep = _sum_weight_pct(short_proposal_rows)
+        mid_dep = _sum_weight_pct(mid_proposal_rows, exclude_tickers=flat)
+        short_dep = _sum_weight_pct(short_proposal_rows, exclude_tickers=flat)
     elif mid_proposal_rows is not None:
-        mid_dep = _sum_weight_pct(mid_proposal_rows)
+        mid_dep = _sum_weight_pct(mid_proposal_rows, exclude_tickers=flat)
         short_dep = (
-            _sum_weight_pct(short_proposal_rows)
+            _sum_weight_pct(short_proposal_rows, exclude_tickers=flat)
             if short_proposal_rows is not None
             else None
         )
     elif short_proposal_rows is not None:
-        short_dep = _sum_weight_pct(short_proposal_rows)
+        short_dep = _sum_weight_pct(short_proposal_rows, exclude_tickers=flat)
         mid_dep = None
     elif hz == "short":
-        short_dep = _sum_weight_pct(proposal_rows)
+        short_dep = _sum_weight_pct(proposal_rows, exclude_tickers=flat)
         mid_dep = None
     else:
-        mid_dep = _sum_weight_pct(proposal_rows)
+        mid_dep = _sum_weight_pct(proposal_rows, exclude_tickers=flat)
         short_dep = None
 
     known = [x for x in (mid_dep, short_dep) if x is not None]
@@ -301,9 +342,16 @@ def _attack_segs_from_rows(
     rows: Sequence[object] | None,
     *,
     sleeve_tag: str,
-) -> tuple[list[BookSlideSeg], float]:
+    flat_tickers: set[str] | None = None,
+) -> tuple[list[BookSlideSeg], float, float]:
+    """공격 칸 + 합. 플랫 Soft는 공격에서 제외하고 flat_sum으로 반환(파킹 흡수)."""
+    skip = {
+        str(t).zfill(6) if str(t).isdigit() else str(t)
+        for t in (flat_tickers or set())
+    }
     segs: list[BookSlideSeg] = []
     attack_sum = 0.0
+    flat_sum = 0.0
     for row in rows or ():
         try:
             w = getattr(row, "weight_pct", None)
@@ -314,8 +362,11 @@ def _attack_segs_from_rows(
             continue
         if pct <= 0.05:
             continue
-        tk = str(getattr(row, "ticker", "") or "").zfill(6)
+        tk = _row_ticker(row)
         name = str(getattr(row, "name", "") or tk).strip() or tk
+        if tk and tk in skip:
+            flat_sum += pct
+            continue
         short_name = name if len(name) <= 6 else name[:5] + "…"
         segs.append(
             BookSlideSeg(
@@ -327,7 +378,7 @@ def _attack_segs_from_rows(
             )
         )
         attack_sum += pct
-    return segs, round(attack_sum, 1)
+    return segs, round(attack_sum, 1), round(flat_sum, 1)
 
 
 def build_book_slide_segments(
@@ -337,24 +388,34 @@ def build_book_slide_segments(
     active_horizon: str = "mid",
     mid_proposal_rows: Sequence[object] | None = None,
     short_proposal_rows: Sequence[object] | None = None,
+    flat_tickers: set[str] | None = None,
 ) -> tuple[list[BookSlideSeg], UnifiedSleeves]:
     """오늘 제안 종목%(공격) + 잔여% = 100.
 
-    잔여(미집행·Soft 공집합)는 **공중 대기가 아니라** 정책 방어와 동일
+    잔여(미집행·Soft 공집합·플랫 Soft)는 **공중 대기가 아니라** 정책 방어와 동일
     단기채에 파킹한다. 표시만 정책C / Soft파킹으로 나눈다.
+    flat_tickers=수량0 Soft → 공격 칸에 넣지 않음.
     """
     sleeves = resolve_unified_sleeves(root)
     segs: list[BookSlideSeg] = []
     attack_sum = 0.0
+    flat_park = 0.0
     if mid_proposal_rows is not None or short_proposal_rows is not None:
-        m_segs, m_sum = _attack_segs_from_rows(mid_proposal_rows, sleeve_tag="중·")
-        s_segs, s_sum = _attack_segs_from_rows(short_proposal_rows, sleeve_tag="단·")
+        m_segs, m_sum, m_flat = _attack_segs_from_rows(
+            mid_proposal_rows, sleeve_tag="중·", flat_tickers=flat_tickers
+        )
+        s_segs, s_sum, s_flat = _attack_segs_from_rows(
+            short_proposal_rows, sleeve_tag="단·", flat_tickers=flat_tickers
+        )
         segs.extend(m_segs)
         segs.extend(s_segs)
         attack_sum = round(m_sum + s_sum, 1)
+        flat_park = round(m_flat + s_flat, 1)
     else:
         tag = "단·" if str(active_horizon).lower() in {"short", "s"} else "중·"
-        a_segs, attack_sum = _attack_segs_from_rows(proposal_rows, sleeve_tag=tag)
+        a_segs, attack_sum, flat_park = _attack_segs_from_rows(
+            proposal_rows, sleeve_tag=tag, flat_tickers=flat_tickers
+        )
         segs.extend(a_segs)
     rest = round(max(0.0, 100.0 - attack_sum), 1)
     # 정책 방어(C) + Soft 미집행분 → 전부 동일 단기채 파킹
@@ -374,6 +435,11 @@ def build_book_slide_segments(
             )
         )
     if park >= 0.05:
+        flat_note = (
+            f" · 플랫 Soft {flat_park:g}% 포함"
+            if flat_park >= 0.05
+            else ""
+        )
         segs.append(
             BookSlideSeg(
                 label=f"파킹 {park:g}%",
@@ -381,7 +447,7 @@ def build_book_slide_segments(
                 kind="park",
                 ticker=sleeves.cash_ticker,
                 title=(
-                    f"파킹 · Soft/추세 미집행 {park:g}% → 동일 {cash_lab} "
+                    f"파킹 · Soft/추세 미집행 {park:g}%{flat_note} → 동일 {cash_lab} "
                     f"(공중 대기 금지 · 정책 개별주 예산 {sleeves.equity_pct:g}%)"
                 ),
             )
@@ -458,6 +524,51 @@ def _seg_bar_html(
             f'<span class="pf-slide-seg-lab">{show}</span></div>'
         )
     return "".join(parts), attack_colors
+
+
+def household_satellite_html(
+    *,
+    mid_of_equity: float | None = None,
+    short_of_equity: float | None = None,
+    household_beta_lo: int = 70,
+    household_beta_hi: int = 90,
+    household_alpha_lo: int = 10,
+    household_alpha_hi: int = 30,
+) -> str:
+    """가계 본체(앱 밖) vs 알파 위성 — Review-only 운영 스트립.
+
+    계좌 % 자동계산·주문·target 쓰기 없음.
+    """
+    mid_e = float(MID_OF_EQUITY if mid_of_equity is None else mid_of_equity)
+    short_e = float(SHORT_OF_EQUITY if short_of_equity is None else short_of_equity)
+    mid_pct = round(100.0 * mid_e)
+    short_pct = round(100.0 * short_e)
+    return (
+        '<div class="pf-hh" role="note" aria-label="가계 본체와 알파 위성">'
+        '<div class="pf-hh-k">가계 운영 · 본체 + 위성</div>'
+        '<div class="pf-hh-row">'
+        f'<div class="pf-hh-card pf-hh-beta">'
+        f'<div class="pf-hh-lab">가계 본체 (앱 밖)</div>'
+        f'<div class="pf-hh-n">{household_beta_lo}~{household_beta_hi}%</div>'
+        f'<div class="pf-hh-hint">베타·글로벌·정적 배분 · 이 화면 밖</div>'
+        f"</div>"
+        f'<div class="pf-hh-card pf-hh-alpha">'
+        f'<div class="pf-hh-lab">알파 위성 (여기)</div>'
+        f'<div class="pf-hh-n">{household_alpha_lo}~{household_alpha_hi}%</div>'
+        f'<div class="pf-hh-hint">Soft 통과만 · 미집행=단기채 파킹</div>'
+        f"</div>"
+        f'<div class="pf-hh-card pf-hh-book">'
+        f'<div class="pf-hh-lab">알파북 안 분할</div>'
+        f'<div class="pf-hh-n">중기 {mid_pct:g} · 단기 {short_pct:g}</div>'
+        f'<div class="pf-hh-hint">단기=모멘텀 위성 · Core에 score_m 없음</div>'
+        f"</div>"
+        "</div>"
+        '<div class="pf-hh-tip">'
+        "권고 비중만 · 계좌 맞춤·자동주문·target 기입 없음 · "
+        "합산 집행·전량 알파 공격 금지 · Review-only"
+        "</div>"
+        "</div>"
+    )
 
 
 def book_slide_bar_html(
@@ -581,8 +692,8 @@ def book_slide_bar_html(
         f'<div class="pf-slide-legend">{"".join(legend_bits)}</div>'
         f"{attack_block}"
         '<div class="pf-slide-tip">'
-        "이렇게 구성: 공격=제안 종목 · 방어=정책 단기채 · "
-        "파킹=Soft 미집행(같은 단기채) · 계좌 % 맞춤 아님 · "
+        "이렇게 구성: 공격=실보유 Soft(수량&gt;0) · 방어=정책 단기채 · "
+        "파킹=플랫 Soft·미집행(같은 단기채) · 계좌 % 맞춤 아님 · "
         "매매 순서는 위 「오늘 매매」·아래 집합 · Review-only</div>"
         "</div>"
     )
@@ -649,6 +760,86 @@ def alpha_envelope_html(alloc: AlphaEnvelopeAlloc) -> str:
     )
 
 
+def market_budget_frac_pct(
+    root: Path | None,
+    market: str,
+    horizon: str = "mid",
+) -> float:
+    """Display % of mid|short sleeve owned by this market (70 or 30)."""
+    policy = load_alpha_book_ops(Path(root) if root is not None else Path("."))
+    return round(float(policy.market_of_horizon(market, horizon)) * 100.0, 1)
+
+
+def _soft_row_bits(rows: Sequence[object] | None) -> tuple[float, list[str]]:
+    total = 0.0
+    bits: list[str] = []
+    for row in rows or ():
+        try:
+            w = getattr(row, "weight_pct", None)
+            if w is None:
+                continue
+            wf = float(w)
+        except (TypeError, ValueError):
+            continue
+        total += wf
+        tk = escape(str(getattr(row, "ticker", "") or ""))
+        nm = escape(str(getattr(row, "name", "") or "")[:12])
+        bits.append(f"{tk} {nm} {wf:g}%")
+    return round(total, 2), bits
+
+
+def combined_soft_budget_html(
+    root: Path | None,
+    *,
+    kospi_rows: Sequence[object] | None,
+    kosdaq_rows: Sequence[object] | None,
+    horizon: str = "mid",
+) -> str:
+    """Review strip: Soft weights by market after 70/30 sleeve split. No ranking merge."""
+    base = Path(root) if root is not None else Path(".")
+    unified = resolve_unified_sleeves(base)
+    policy = load_alpha_book_ops(base)
+    h = str(horizon or "mid").strip().lower()
+    sleeve_pct = (
+        float(unified.short_pct) if h.startswith("short") else float(unified.mid_pct)
+    )
+    k_frac = float(policy.market_of_horizon("KOSPI", h))
+    q_frac = float(policy.market_of_horizon("KOSDAQ", h))
+    k_budget = round(sleeve_pct * k_frac, 2)
+    q_budget = round(sleeve_pct * q_frac, 2)
+    k_sum, k_bits = _soft_row_bits(kospi_rows)
+    q_sum, q_bits = _soft_row_bits(kosdaq_rows)
+    combined = round(k_sum + q_sum, 2)
+    ok = combined <= sleeve_pct + 0.35
+    status = "합≤중기한도" if ok else "합>중기한도 — 비중 재확인"
+    if h.startswith("short"):
+        status = "합≤단기한도" if ok else "합>단기한도 — 비중 재확인"
+    k_line = " · ".join(k_bits) if k_bits else "(Soft 0)"
+    q_line = " · ".join(q_bits) if q_bits else "(Soft 0)"
+    return (
+        '<div class="pf-env-strip pf-soft-budget" role="status">'
+        f'<div class="pf-env-k">통합 Soft 예산 · '
+        f'{"단기" if h.startswith("short") else "중기"}'
+        f'{sleeve_pct:g}% 안 코스피{round(k_frac * 100):g}/코스닥{round(q_frac * 100):g}'
+        f'</div>'
+        f'<div class="pf-env-policy">'
+        f"코스피 예산 <b>{k_budget:g}%</b> · Soft합 <b>{k_sum:g}%</b>"
+        f' <span class="pf-env-muted">({k_line})</span>'
+        f"</div>"
+        f'<div class="pf-env-policy">'
+        f"코스닥 예산 <b>{q_budget:g}%</b> · Soft합 <b>{q_sum:g}%</b>"
+        f' <span class="pf-env-muted">({q_line})</span>'
+        f"</div>"
+        f'<div class="pf-env-deploy">합계 Soft <b>{combined:g}%</b> / '
+        f'한도 {sleeve_pct:g}% · {escape(status)}</div>'
+        '<div class="pf-env-tip">'
+        "시장별 Soft 순위 유지 · 비중만 분할 · 점수 합산·market=ALL 없음 · "
+        "target·자동주문 없음 · Review-only"
+        "</div>"
+        "</div>"
+    )
+
+
 __all__ = [
     "MID_OF_EQUITY",
     "SHORT_OF_EQUITY",
@@ -659,6 +850,10 @@ __all__ = [
     "book_slide_bar_html",
     "build_alpha_envelope_alloc",
     "build_book_slide_segments",
+    "combined_soft_budget_html",
+    "household_satellite_html",
+    "market_budget_frac_pct",
+    "market_sleeve_share",
     "resolve_envelope_policy",
     "resolve_equity_cash_shares",
     "load_strategy_posture",

@@ -199,7 +199,7 @@ portfolio:
   sec_input_fold: "합격선·PH추적 · 제안 다시 고를 때만"
   input_caption: "후보「보유」는 위 상시 · 여기는 합격선·PH만"
   input_fold_label: "합격선·편입 수 바꾸기"
-  slide_bar_caption: "목표 구성(계좌 % 아님) · 공격=제안 · 방어·파킹=단기채 · 카드=할 일"
+  slide_bar_caption: "목표 구성(계좌 % 아님) · 공격=실보유 Soft · 플랫 Soft·미집행=파킹 · 방어=단기채 · 오늘 신규≤2종 · 보유 Soft 4–6 수렴 · 카드=할 일"
   screen_deep_btn: "심층 다시 그리기"
   screen_review_caption: "QVM으로 고르고 · 심층·공시로 걸러 · 제외검토·보류부터 Review · 통과분만 사람 집행"
   sec_proposal_evidence: "근거 · 섹터·게이트·목표가"
