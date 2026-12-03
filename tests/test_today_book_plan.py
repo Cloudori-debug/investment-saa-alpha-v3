@@ -8,6 +8,7 @@ from alpha_system.ui.services.today_book_plan import (
     SoftDeskPlan,
     human_with_how_much,
     playbook_caption,
+    soft_exec_steps_html,
     soft_held_flat_sets,
     today_pct_label,
 )
@@ -65,6 +66,31 @@ def test_human_yaml_hold_and_buy() -> None:
     )
     assert "HTS 분할 매수" in buy
     assert "Soft자리 15%" in buy
+
+
+def test_soft_exec_steps_html_has_four_steps() -> None:
+    plan = SoftDeskPlan(
+        market="KOSPI",
+        soft_slots=3,
+        soft_held=0,
+        soft_flat=3,
+        hold_min=4,
+        hold_max=6,
+        today_buy_max=2,
+        today_buy_open=0,
+        activist_today_max=1,
+        market_soft_budget_pct=31.5,
+        per_name_soft_pct=5.2,
+        proposal_n=3,
+    )
+    html = soft_exec_steps_html(plan)
+    assert "오늘 Soft 순서" in html
+    assert "플랫 Soft OUT" in html
+    assert "출구 YAML" in html
+    assert "≤33%" in html
+    assert "4–6" in html
+    assert "단기채 파킹" in html
+    assert "target 자동기입 없음" in html
 
 
 def test_playbook_caption_has_hold_band() -> None:

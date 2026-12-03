@@ -709,6 +709,7 @@ def _render_today_book(
         build_soft_desk_plan,
         guide_rows_for_today_book,
         playbook_caption,
+        soft_exec_steps_html,
     )
 
     rows = _desk_records(mid_ctx, sleeve="중기 Soft")
@@ -727,6 +728,7 @@ def _render_today_book(
         rows.append(row)
     st.markdown("**오늘 매매**")
     _render_dual_sleeve_caption(mid_ctx)
+    plan = None
     try:
         from dataclasses import replace
 
@@ -758,11 +760,17 @@ def _render_today_book(
         )
     except Exception:  # noqa: BLE001
         pass
+    st.markdown(soft_exec_steps_html(plan), unsafe_allow_html=True)
     st.caption(
-        "구분 Soft 승격=점수판 Soft밖 실종목(시프트업 등) · "
-        "중기 Soft 교체=플랫 Soft 이종목0% · 행동주의·단기. "
-        "현금 임시파킹≠목표 · Soft 4–6 채우기 · 오늘 Soft≤2·≤33% · "
-        "주문 HTS · Soft·행동주의 합산 금지 · target 자동기입 없음."
+        copy_get(
+            "portfolio",
+            "today_book_legend",
+            default=(
+                "구분 Soft 승격=점수판 Soft밖 실종목 · "
+                "중기 Soft 교체=플랫 Soft 이종목0% · 행동주의·단기 · "
+                "표의 할 일=아래 순서와 같음 · 주문 HTS · target 자동기입 없음"
+            ),
+        )
     )
     if not rows:
         st.info(

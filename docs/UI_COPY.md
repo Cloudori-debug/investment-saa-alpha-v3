@@ -146,6 +146,8 @@ portfolio:
   household_satellite_caption: "Most of household=core (off-app) · Soft satellite only · no blended execution · target human-only"
   tab_label: "Portfolio view"
   tab_ops: "Trade today"
+  today_soft_steps: "오늘 Soft 순서 · ①전략›Soft OUT · ②승격(YAML·여유) · ③HTS≤33%·오늘≤2 · ④보유4–6·그전 단기채파킹"
+  today_book_legend: "구분 Soft 승격=점수판 Soft밖 실종목 · 중기 Soft 교체=플랫 Soft 이종목0% · 행동주의·단기 · 표의 할 일=위 순서와 같음 · 주문 HTS · target 자동기입 없음"
   tab_universe: "Universe"
   sec_strategy_cands: "전략별 투자 후보 · 연금·ISA / 일반"
   universe_caption: "기본=추천스택 · 연금·ISA(정적+듀얼)·일반(Soft+단기) · 계좌%·가계% · 합산집행 금지 · target 사람만"

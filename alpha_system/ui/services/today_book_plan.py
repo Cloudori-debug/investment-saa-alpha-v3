@@ -210,6 +210,28 @@ def playbook_caption(plan: SoftDeskPlan) -> str:
     )
 
 
+def soft_exec_steps_html(plan: SoftDeskPlan | None = None) -> str:
+    """오늘 매매 위 고정 4단계 · Soft OUT→승격→HTS→누적."""
+    today_max = 2
+    hold_lo, hold_hi = 4, 6
+    if plan is not None:
+        today_max = max(1, int(plan.today_buy_max))
+        hold_lo = int(plan.hold_min)
+        hold_hi = int(plan.hold_max)
+    steps = (
+        "① 전략 › Soft 운영에서 플랫 Soft OUT",
+        "② 표 Soft 승격 중 출구 YAML·목표가 여유 되는 것만 Soft 편입",
+        f"③ HTS 사기 ≤33% · 오늘 Soft≤{today_max} · Soft+행동주의 합산 금지",
+        f"④ 실보유 {hold_lo}–{hold_hi}까지 누적 · 그 전엔 단기채 파킹 유지",
+    )
+    body = " · ".join(steps)
+    return (
+        '<div class="pf-hh-tip" role="note">'
+        f"<b>오늘 Soft 순서</b> · {body} · Review-only · target 자동기입 없음"
+        "</div>"
+    )
+
+
 def _replace_candidates(
     ctx: Any,
     *,
@@ -332,6 +354,7 @@ __all__ = [
     "guide_rows_for_today_book",
     "human_with_how_much",
     "playbook_caption",
+    "soft_exec_steps_html",
     "soft_held_flat_sets",
     "today_pct_label",
 ]
